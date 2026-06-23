@@ -22,6 +22,7 @@ from pydantic import BaseModel
 load_dotenv()
 
 MODEL = "gemini-2.5-flash"
+FRONTEND_ORIGIN = os.getenv("FRONTEND_ORIGIN")
 
 _client = None
 
@@ -46,9 +47,14 @@ app = FastAPI(title="ExamGenie API")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
-        "http://localhost:5173",
-        "http://127.0.0.1:5173",
-        "http://localhost:3000",
+        origin
+        for origin in [
+            "http://localhost:5173",
+            "http://127.0.0.1:5173",
+            "http://localhost:3000",
+            FRONTEND_ORIGIN,
+        ]
+        if origin
     ],
     allow_methods=["*"],
     allow_headers=["*"],

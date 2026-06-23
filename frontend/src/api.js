@@ -1,4 +1,5 @@
 // Thin client for the ExamGenie backend.
+const API_BASE = (import.meta.env.VITE_API_BASE_URL || "").replace(/\/$/, "");
 
 async function handle(res) {
   if (!res.ok) {
@@ -17,12 +18,12 @@ async function handle(res) {
 export async function analyzePapers(files) {
   const form = new FormData();
   for (const f of files) form.append("files", f);
-  return handle(await fetch("/api/analyze", { method: "POST", body: form }));
+  return handle(await fetch(`${API_BASE}/api/analyze`, { method: "POST", body: form }));
 }
 
 export async function generateMock({ course, topics, numQuestions, difficulty }) {
   return handle(
-    await fetch("/api/generate-mock", {
+    await fetch(`${API_BASE}/api/generate-mock`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -37,7 +38,7 @@ export async function generateMock({ course, topics, numQuestions, difficulty })
 
 export async function gradeAnswer({ question, answer, maxMarks }) {
   return handle(
-    await fetch("/api/grade", {
+    await fetch(`${API_BASE}/api/grade`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ question, answer, max_marks: maxMarks }),
@@ -50,7 +51,7 @@ export async function gradeImage({ question, file, maxMarks }) {
   form.append("question", question);
   form.append("max_marks", String(maxMarks));
   form.append("file", file);
-  return handle(await fetch("/api/grade-image", { method: "POST", body: form }));
+  return handle(await fetch(`${API_BASE}/api/grade-image`, { method: "POST", body: form }));
 }
 
 export async function explainResult({
@@ -63,7 +64,7 @@ export async function explainResult({
   modelAnswer,
 }) {
   return handle(
-    await fetch("/api/explain", {
+    await fetch(`${API_BASE}/api/explain`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -81,7 +82,7 @@ export async function explainResult({
 
 export async function getStudyPlan({ course, weakTopics, examDate, hoursPerDay }) {
   return handle(
-    await fetch("/api/study-plan", {
+    await fetch(`${API_BASE}/api/study-plan`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
