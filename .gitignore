@@ -1,5 +1,6 @@
 # Python
 backend/.venv/
+backend/.venv-broken/
 __pycache__/
 *.pyc
 backend/.env

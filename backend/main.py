@@ -11,6 +11,7 @@ can render directly.
 import json
 import os
 import asyncio
+import sys
 from io import BytesIO
 from datetime import date
 
@@ -512,3 +513,19 @@ async def explain(req: ExplainRequest):
 async def health():
     key_loaded = bool(os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY"))
     return {"status": "ok", "model": MODEL, "key_loaded": key_loaded}
+
+
+@app.get("/api/diagnostics")
+async def diagnostics():
+    """Local setup checks that do not call Gemini."""
+    key = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
+    return {
+        "status": "ok",
+        "model": MODEL,
+        "python": sys.executable,
+        "key_loaded": bool(key),
+        "pdf_support": PdfReader is not None and PdfWriter is not None,
+        "analyze_chunk_pages": ANALYZE_CHUNK_PAGES,
+        "analyze_chunk_files": ANALYZE_CHUNK_FILES,
+        "gemini_max_retries": GEMINI_MAX_RETRIES,
+    }
