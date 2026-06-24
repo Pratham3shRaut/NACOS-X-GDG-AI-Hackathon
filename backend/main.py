@@ -10,6 +10,8 @@ can render directly.
 
 import json
 import os
+import asyncio
+from io import BytesIO
 from datetime import date
 
 from dotenv import load_dotenv
@@ -19,10 +21,24 @@ from google import genai
 from google.genai import types
 from pydantic import BaseModel
 
+try:
+    from pypdf import PdfReader, PdfWriter
+except ImportError:  # Keep image-only uploads working if deps are not installed yet.
+    PdfReader = None
+    PdfWriter = None
+
 load_dotenv()
 
 MODEL = "gemini-2.5-flash"
-FRONTEND_ORIGIN = os.getenv("FRONTEND_ORIGIN")
+FRONTEND_ORIGINS = [
+    origin.strip().rstrip("/")
+    for origin in os.getenv("FRONTEND_ORIGIN", "").split(",")
+    if origin.strip()
+]
+ANALYZE_CHUNK_PAGES = max(1, int(os.getenv("ANALYZE_CHUNK_PAGES", "2")))
+ANALYZE_CHUNK_FILES = max(1, int(os.getenv("ANALYZE_CHUNK_FILES", "1")))
+ANALYZE_CHUNK_DELAY_SECONDS = max(0.0, float(os.getenv("ANALYZE_CHUNK_DELAY_SECONDS", "5")))
+GEMINI_MAX_RETRIES = max(1, int(os.getenv("GEMINI_MAX_RETRIES", "4")))
 
 _client = None
 
@@ -43,17 +59,17 @@ def get_client():
 
 app = FastAPI(title="ExamGenie API")
 
-# Vite dev server runs on 5173; allow it (and a couple of common fallbacks).
+# Vite dev server runs on 5173; allow it (and configured deployed frontends).
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
         origin
-        for origin in [
+        for origin in (
             "http://localhost:5173",
             "http://127.0.0.1:5173",
             "http://localhost:3000",
-            FRONTEND_ORIGIN,
-        ]
+            *FRONTEND_ORIGINS,
+        )
         if origin
     ],
     allow_methods=["*"],
@@ -63,29 +79,118 @@ app.add_middleware(
 SUPPORTED_IMAGE_TYPES = {"image/png", "image/jpeg", "image/jpg", "image/webp", "image/heic", "image/heif"}
 
 
-def _structured_call(system: str, contents, schema) -> dict:
-    """Call Gemini with a response schema and return the parsed dict."""
-    try:
-        response = get_client().models.generate_content(
-            model=MODEL,
-            contents=contents,
-            config=types.GenerateContentConfig(
-                system_instruction=system,
-                response_mime_type="application/json",
-                response_schema=schema,
-                temperature=0.4,
-            ),
-        )
-    except Exception as e:  # google.genai raises its own error types
-        raise HTTPException(status_code=502, detail=f"Gemini API error: {e}")
+def _is_rate_limit_error(error: Exception) -> bool:
+    text = str(error).lower()
+    status = getattr(error, "status_code", None) or getattr(error, "code", None)
+    return status == 429 or "429" in text or "rate limit" in text or "quota" in text
 
-    text = response.text
-    if not text:
-        raise HTTPException(status_code=502, detail="Empty response from the model.")
+
+async def _structured_call(system: str, contents, schema) -> dict:
+    """Call Gemini with a response schema and return the parsed dict."""
+    last_error = None
+    for attempt in range(GEMINI_MAX_RETRIES):
+        try:
+            response = await asyncio.to_thread(
+                get_client().models.generate_content,
+                model=MODEL,
+                contents=contents,
+                config=types.GenerateContentConfig(
+                    system_instruction=system,
+                    response_mime_type="application/json",
+                    response_schema=schema,
+                    temperature=0.4,
+                ),
+            )
+            text = response.text
+            if not text:
+                raise HTTPException(status_code=502, detail="Empty response from the model.")
+            try:
+                return json.loads(text)
+            except json.JSONDecodeError:
+                raise HTTPException(status_code=502, detail="Could not parse the model response.")
+        except HTTPException:
+            raise
+        except Exception as e:  # google.genai raises its own error types
+            last_error = e
+            if not _is_rate_limit_error(e) or attempt == GEMINI_MAX_RETRIES - 1:
+                break
+            await asyncio.sleep(15 * (attempt + 1))
+
+    raise HTTPException(status_code=502, detail=f"Gemini API error: {last_error}")
+
+
+def _split_pdf_upload(item: dict) -> list[dict]:
+    if item["content_type"] != "application/pdf" or PdfReader is None or PdfWriter is None:
+        return [item]
+
     try:
-        return json.loads(text)
-    except json.JSONDecodeError:
-        raise HTTPException(status_code=502, detail="Could not parse the model response.")
+        reader = PdfReader(BytesIO(item["data"]))
+        total_pages = len(reader.pages)
+        if total_pages <= ANALYZE_CHUNK_PAGES:
+            return [item]
+
+        chunks = []
+        for start in range(0, total_pages, ANALYZE_CHUNK_PAGES):
+            writer = PdfWriter()
+            end = min(start + ANALYZE_CHUNK_PAGES, total_pages)
+            for page_index in range(start, end):
+                writer.add_page(reader.pages[page_index])
+            output = BytesIO()
+            writer.write(output)
+            chunks.append(
+                {
+                    "data": output.getvalue(),
+                    "content_type": "application/pdf",
+                    "label": f"{item['label']} pages {start + 1}-{end}",
+                }
+            )
+        return chunks
+    except Exception:
+        return [item]
+
+
+def _chunk_uploads(items: list[dict]) -> list[list[dict]]:
+    expanded = []
+    for item in items:
+        expanded.extend(_split_pdf_upload(item))
+
+    chunks = []
+    current = []
+    for item in expanded:
+        current.append(item)
+        max_size = ANALYZE_CHUNK_FILES
+        if item["content_type"] == "application/pdf":
+            max_size = 1
+        if len(current) >= max_size:
+            chunks.append(current)
+            current = []
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+async def _analyze_chunk(chunk: list[dict], index: int, total: int) -> dict:
+    labels = ", ".join(item["label"] for item in chunk)
+    instruction = (
+        f"This is chunk {index} of {total} from the uploaded past exam papers: {labels}.\n"
+        "Extract every visible question from this chunk only. Identify topics and local "
+        "patterns found in this chunk. Return the structured analysis for this chunk."
+    )
+    return await _structured_call(ANALYZE_SYSTEM, _parts_from_uploads(chunk, instruction), AnalyzeResult)
+
+
+async def _merge_analyses(chunk_results: list[dict]) -> dict:
+    if len(chunk_results) == 1:
+        return chunk_results[0]
+
+    compact_results = json.dumps(chunk_results, ensure_ascii=False)
+    instruction = (
+        "Merge these chunk-level analyses from the same course into one final exam analysis. "
+        "Deduplicate repeated questions, combine topic frequencies, and make final predictions "
+        "from the full pattern across all chunks. Return only the final structured analysis.\n\n"
+        f"{compact_results}"
+    )
+    return await _structured_call(ANALYZE_SYSTEM, instruction, AnalyzeResult)
 
 
 def _parts_from_uploads(files, instruction: str):
@@ -154,15 +259,22 @@ async def analyze(files: list[UploadFile] = File(...)):
                 status_code=400,
                 detail=f"Unsupported file type '{ctype}'. Use PNG, JPG, WEBP, or PDF.",
             )
-        loaded.append({"data": await f.read(), "content_type": ctype})
+        loaded.append(
+            {
+                "data": await f.read(),
+                "content_type": ctype,
+                "label": f.filename or f"upload {len(loaded) + 1}",
+            }
+        )
 
-    instruction = (
-        "These are past exam papers for one course. Extract the questions, analyse the "
-        "topic patterns across them, and predict the most likely topics for the next exam. "
-        "Return the structured analysis."
-    )
-    contents = _parts_from_uploads(loaded, instruction)
-    return _structured_call(ANALYZE_SYSTEM, contents, AnalyzeResult)
+    chunks = _chunk_uploads(loaded)
+    chunk_results = []
+    for index, chunk in enumerate(chunks, start=1):
+        if index > 1 and ANALYZE_CHUNK_DELAY_SECONDS:
+            await asyncio.sleep(ANALYZE_CHUNK_DELAY_SECONDS)
+        chunk_results.append(await _analyze_chunk(chunk, index, len(chunks)))
+
+    return await _merge_analyses(chunk_results)
 
 
 # --------------------------------------------------------------------------- #
@@ -207,7 +319,7 @@ async def generate_mock(req: MockRequest):
         f"Create {req.num_questions} {req.difficulty}-difficulty exam questions. "
         "Make them feel like the real paper, not generic textbook questions."
     )
-    return _structured_call(MOCK_SYSTEM, instruction, MockResult)
+    return await _structured_call(MOCK_SYSTEM, instruction, MockResult)
 
 
 # --------------------------------------------------------------------------- #
@@ -248,7 +360,7 @@ async def grade(req: GradeRequest):
         f"Student answer:\n{req.answer}\n\n"
         "Grade it and return the structured feedback."
     )
-    return _structured_call(GRADE_SYSTEM, instruction, GradeResult)
+    return await _structured_call(GRADE_SYSTEM, instruction, GradeResult)
 
 
 # --------------------------------------------------------------------------- #
@@ -299,7 +411,7 @@ async def grade_image(
         types.Part.from_bytes(data=data, mime_type=media_type),
         types.Part.from_text(text=instruction),
     ]
-    return _structured_call(GRADE_IMAGE_SYSTEM, parts, GradeImageResult)
+    return await _structured_call(GRADE_IMAGE_SYSTEM, parts, GradeImageResult)
 
 
 # --------------------------------------------------------------------------- #
@@ -349,7 +461,7 @@ async def study_plan(req: StudyPlanRequest):
         "Create the day-by-day plan. Front-load the weakest topics, schedule spaced reviews, "
         "and leave the final day for a full mock + light review."
     )
-    return _structured_call(STUDY_PLAN_SYSTEM, instruction, StudyPlanResult)
+    return await _structured_call(STUDY_PLAN_SYSTEM, instruction, StudyPlanResult)
 
 
 # --------------------------------------------------------------------------- #
@@ -393,7 +505,7 @@ async def explain(req: ExplainRequest):
         f"Model answer: {req.model_answer}\n\n"
         "Write the spoken explanation now."
     )
-    return _structured_call(EXPLAIN_SYSTEM, instruction, ExplainResult)
+    return await _structured_call(EXPLAIN_SYSTEM, instruction, ExplainResult)
 
 
 @app.get("/api/health")
